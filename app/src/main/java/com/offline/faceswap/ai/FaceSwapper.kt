@@ -92,54 +92,69 @@ class FaceSwapper(
         enableEnhancement: Boolean,
         preserveMouth: Boolean
     ): Bitmap {
-        val aligned = FaceAligner.alignFace(targetFrame, targetLandmarks, swapSize)
-        val alignedTargetBmp = aligned.bitmap
+        var step = "對齊目標臉部"
+        try {
+            val aligned = FaceAligner.alignFace(targetFrame, targetLandmarks, swapSize)
+            val alignedTargetBmp = aligned.bitmap
 
-        val swapped128 = runSwapInference(alignedTargetBmp, sourceLatent)
+            step = "InSwapper推論"
+            val swapped128 = runSwapInference(alignedTargetBmp, sourceLatent)
 
-        val outputBitmap = targetFrame.copy(Bitmap.Config.ARGB_8888, true)
-        val canvas = Canvas(outputBitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            step = "複製輸出畫布"
+            val outputBitmap = targetFrame.copy(Bitmap.Config.ARGB_8888, true)
+            val canvas = Canvas(outputBitmap)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-        if (enableEnhancement && enhanceSession != null && enhanceInputName != null) {
-            val aligned512 = FaceAligner.alignFace(targetFrame, targetLandmarks, enhanceSize)
-            val upscaled = Bitmap.createScaledBitmap(swapped128, enhanceSize, enhanceSize, true)
-            swapped128.recycle()
+            if (enableEnhancement && enhanceSession != null && enhanceInputName != null) {
+                step = "對齊512增強畫布"
+                val aligned512 = FaceAligner.alignFace(targetFrame, targetLandmarks, enhanceSize)
+                val upscaled = Bitmap.createScaledBitmap(swapped128, enhanceSize, enhanceSize, true)
+                swapped128.recycle()
 
-            val enhanced512 = runEnhanceInference(upscaled)
-            upscaled.recycle()
+                step = "GFPGAN清晰增強"
+                val enhanced512 = runEnhanceInference(upscaled)
+                upscaled.recycle()
 
-            val finalMask = if (preserveMouth) {
-                val mouthMask = faceParser?.computeMouthExclusionMask(aligned512.bitmap, enhanceSize)
-                    ?: fallbackMouthMask512
-                combineMasks(mask512, mouthMask)
+                val finalMask = if (preserveMouth) {
+                    step = "FaceParser口腔分割"
+                    val mouthMask = faceParser?.computeMouthExclusionMask(aligned512.bitmap, enhanceSize)
+                        ?: fallbackMouthMask512
+                    combineMasks(mask512, mouthMask)
+                } else {
+                    mask512
+                }
+
+                step = "色彩融合與貼回(512)"
+                matchColorAndApplyMask(enhanced512, aligned512.bitmap, finalMask)
+                aligned512.bitmap.recycle()
+                alignedTargetBmp.recycle()
+
+                canvas.drawBitmap(enhanced512, aligned512.inverseMatrix, paint)
+                enhanced512.recycle()
             } else {
-                mask512
+                val finalMask = if (preserveMouth) {
+                    step = "FaceParser口腔分割(128)"
+                    val mouthMask = faceParser?.computeMouthExclusionMask(alignedTargetBmp, swapSize)
+                        ?: fallbackMouthMask128
+                    combineMasks(mask128, mouthMask)
+                } else {
+                    mask128
+                }
+
+                step = "色彩融合與貼回(128)"
+                matchColorAndApplyMask(swapped128, alignedTargetBmp, finalMask)
+                alignedTargetBmp.recycle()
+
+                canvas.drawBitmap(swapped128, aligned.inverseMatrix, paint)
+                swapped128.recycle()
             }
 
-            matchColorAndApplyMask(enhanced512, aligned512.bitmap, finalMask)
-            aligned512.bitmap.recycle()
-            alignedTargetBmp.recycle()
-
-            canvas.drawBitmap(enhanced512, aligned512.inverseMatrix, paint)
-            enhanced512.recycle()
-        } else {
-            val finalMask = if (preserveMouth) {
-                val mouthMask = faceParser?.computeMouthExclusionMask(alignedTargetBmp, swapSize)
-                    ?: fallbackMouthMask128
-                combineMasks(mask128, mouthMask)
-            } else {
-                mask128
-            }
-
-            matchColorAndApplyMask(swapped128, alignedTargetBmp, finalMask)
-            alignedTargetBmp.recycle()
-
-            canvas.drawBitmap(swapped128, aligned.inverseMatrix, paint)
-            swapped128.recycle()
+            return outputBitmap
+        } catch (e: Throwable) {
+            val loc = e.stackTrace.firstOrNull { it.className.startsWith("com.offline.faceswap") }
+                ?.let { "${it.fileName}:${it.lineNumber}" } ?: ""
+            throw IllegalStateException("[$step] ${e::class.java.simpleName} ($loc): ${e.message ?: "無訊息"}", e)
         }
-
-        return outputBitmap
     }
 
     private fun combineMasks(faceMask: FloatArray, mouthMask: FloatArray): FloatArray {
