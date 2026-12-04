@@ -77,8 +77,8 @@ class VideoSwapProcessor(
 
     private fun extractCandidates(bitmap: Bitmap): List<FaceCandidate> {
         val env = OrtEnvironment.getEnvironment()
-        FaceDetectorScf(env, modelManager.getModelFile(ModelType.DETECTOR)).use { detector ->
-            FaceRecognizer(env, modelManager.getModelFile(ModelType.RECOGNIZER)).use { recognizer ->
+        FaceDetectorScf(env, modelManager.getModelFile(ModelType.DETECTOR), useNnapi = false).use { detector ->
+            FaceRecognizer(env, modelManager.getModelFile(ModelType.RECOGNIZER), useNnapi = false).use { recognizer ->
                 val detected = detector.detect(bitmap)
                 return detected.mapIndexed { index, face ->
                     val thumb = cropThumbnail(bitmap, face.rect)
@@ -115,8 +115,10 @@ class VideoSwapProcessor(
             null
         }
 
-        FaceDetectorScf(env, modelManager.getModelFile(ModelType.DETECTOR)).use { detector ->
-            FaceRecognizer(env, modelManager.getModelFile(ModelType.RECOGNIZER)).use { recognizer ->
+        onProgress(SwapProgress(0, 1, 0f, 0L, "正在載入 AI 模型..."))
+
+        FaceDetectorScf(env, modelManager.getModelFile(ModelType.DETECTOR), useNnapi = false).use { detector ->
+            FaceRecognizer(env, modelManager.getModelFile(ModelType.RECOGNIZER), useNnapi = false).use { recognizer ->
                 FaceSwapper(
                     env = env,
                     swapperFile = modelManager.getModelFile(ModelType.SWAPPER),
@@ -180,9 +182,8 @@ class VideoSwapProcessor(
         val videoMime = vFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
         val srcWidth = vFormat.getInteger(MediaFormat.KEY_WIDTH)
         val srcHeight = vFormat.getInteger(MediaFormat.KEY_HEIGHT)
-        val rotation = if (vFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-            vFormat.getInteger(MediaFormat.KEY_ROTATION)
-        } else 0
+
+        val rotation = readVideoRotation(videoUri, vFormat)
         val durationUs = if (vFormat.containsKey(MediaFormat.KEY_DURATION)) {
             vFormat.getLong(MediaFormat.KEY_DURATION)
         } else 0L
@@ -238,7 +239,7 @@ class VideoSwapProcessor(
             val startTimeMs = System.currentTimeMillis()
             var lastFaceCenter: Pair<Float, Float>? = null
 
-            onProgress(SwapProgress(0, estimatedTotalFrames, 0f, 0L, "正在初始化 AI 模型與影音管線..."))
+            onProgress(SwapProgress(0, estimatedTotalFrames, 0f, 0L, "正在處理第 1 幀..."))
 
             while (!encodeDone) {
                 coroutineContext.ensureActive()
@@ -246,14 +247,16 @@ class VideoSwapProcessor(
                 if (!inputDone) {
                     val inIdx = decoder.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val buf = decoder.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(buf, 0)
-                        if (sampleSize < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                            extractor.advance()
+                        val buf = decoder.getInputBuffer(inIdx)
+                        if (buf != null) {
+                            val sampleSize = extractor.readSampleData(buf, 0)
+                            if (sampleSize < 0) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
                 }
@@ -291,13 +294,7 @@ class VideoSwapProcessor(
                                 val yuvBytes = bitmapToYuv420(swappedBmp, colorFormat)
                                 swappedBmp.recycle()
 
-                                val encInIdx = encoder.dequeueInputBuffer(20_000)
-                                if (encInIdx >= 0) {
-                                    val encBuf = encoder.getInputBuffer(encInIdx)!!
-                                    encBuf.clear()
-                                    encBuf.put(yuvBytes)
-                                    encoder.queueInputBuffer(encInIdx, 0, yuvBytes.size, decInfo.presentationTimeUs, 0)
-                                }
+                                queueToEncoderSafely(encoder, yuvBytes, decInfo.presentationTimeUs, 0)
 
                                 processedFrames++
                                 val elapsedSec = max(1L, (System.currentTimeMillis() - startTimeMs) / 1000L)
@@ -322,10 +319,7 @@ class VideoSwapProcessor(
 
                         if (isEos) {
                             decodeDone = true
-                            val encInIdx = encoder.dequeueInputBuffer(20_000)
-                            if (encInIdx >= 0) {
-                                encoder.queueInputBuffer(encInIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            }
+                            queueToEncoderSafely(encoder, ByteArray(0), 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         }
                     }
                 }
@@ -338,21 +332,25 @@ class VideoSwapProcessor(
                             if (!muxerStarted) {
                                 muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
                                 if (audioTrackIndex != -1 && inputAudioFormat != null) {
-                                    muxerAudioTrack = muxer.addTrack(inputAudioFormat)
+                                    runCatching {
+                                        muxerAudioTrack = muxer.addTrack(inputAudioFormat)
+                                    }
                                 }
                                 muxer.start()
                                 muxerStarted = true
                             }
                         }
                         encOutIdx >= 0 -> {
-                            val encodedData = encoder.getOutputBuffer(encOutIdx)!!
-                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                                encInfo.size = 0
-                            }
-                            if (encInfo.size > 0 && muxerStarted) {
-                                encodedData.position(encInfo.offset)
-                                encodedData.limit(encInfo.offset + encInfo.size)
-                                muxer.writeSampleData(muxerVideoTrack, encodedData, encInfo)
+                            val encodedData = encoder.getOutputBuffer(encOutIdx)
+                            if (encodedData != null) {
+                                if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                    encInfo.size = 0
+                                }
+                                if (encInfo.size > 0 && muxerStarted) {
+                                    encodedData.position(encInfo.offset)
+                                    encodedData.limit(encInfo.offset + encInfo.size)
+                                    muxer.writeSampleData(muxerVideoTrack, encodedData, encInfo)
+                                }
                             }
                             encoder.releaseOutputBuffer(encOutIdx, false)
                             if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -366,21 +364,23 @@ class VideoSwapProcessor(
 
             if (audioTrackIndex != -1 && muxerStarted && muxerAudioTrack != -1) {
                 onProgress(SwapProgress(processedFrames, processedFrames, 0.99f, 0L, "正在合併原始音訊..."))
-                extractor.unselectTrack(videoTrackIndex)
-                extractor.selectTrack(audioTrackIndex)
-                extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                val audioBuf = ByteBuffer.allocate(256 * 1024)
-                val audioInfo = MediaCodec.BufferInfo()
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val size = extractor.readSampleData(audioBuf, 0)
-                    if (size < 0) break
-                    audioInfo.offset = 0
-                    audioInfo.size = size
-                    audioInfo.presentationTimeUs = extractor.sampleTime
-                    audioInfo.flags = extractor.sampleFlags
-                    muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
-                    extractor.advance()
+                runCatching {
+                    extractor.unselectTrack(videoTrackIndex)
+                    extractor.selectTrack(audioTrackIndex)
+                    extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    val audioBuf = ByteBuffer.allocate(512 * 1024)
+                    val audioInfo = MediaCodec.BufferInfo()
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val size = extractor.readSampleData(audioBuf, 0)
+                        if (size < 0) break
+                        audioInfo.offset = 0
+                        audioInfo.size = size
+                        audioInfo.presentationTimeUs = extractor.sampleTime
+                        audioInfo.flags = extractor.sampleFlags
+                        muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+                        extractor.advance()
+                    }
                 }
             }
 
@@ -393,6 +393,46 @@ class VideoSwapProcessor(
             runCatching { if (muxerStarted) muxer.stop() }
             runCatching { muxer.release() }
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun queueToEncoderSafely(
+        encoder: MediaCodec,
+        data: ByteArray,
+        ptsUs: Long,
+        flags: Int
+    ) {
+        var retries = 0
+        while (retries < 10) {
+            val encInIdx = encoder.dequeueInputBuffer(20_000)
+            if (encInIdx >= 0) {
+                val encBuf = encoder.getInputBuffer(encInIdx)
+                if (encBuf != null) {
+                    encBuf.clear()
+                    val writeLen = min(data.size, encBuf.remaining())
+                    if (writeLen > 0) {
+                        encBuf.put(data, 0, writeLen)
+                    }
+                    encoder.queueInputBuffer(encInIdx, 0, writeLen, ptsUs, flags)
+                }
+                return
+            }
+            retries++
+        }
+    }
+
+    private fun readVideoRotation(videoUri: Uri, format: MediaFormat): Int {
+        if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+            return format.getInteger(MediaFormat.KEY_ROTATION)
+        }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, videoUri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

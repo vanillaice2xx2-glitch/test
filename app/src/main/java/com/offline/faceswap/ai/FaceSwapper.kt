@@ -19,8 +19,7 @@ class FaceSwapper(
     private val env: OrtEnvironment,
     swapperFile: File,
     enhancerFile: File? = null,
-    parserFile: File? = null,
-    useNnapi: Boolean = true
+    parserFile: File? = null
 ) : AutoCloseable {
 
     private val swapSession: OrtSession
@@ -42,10 +41,8 @@ class FaceSwapper(
 
     init {
         val opts = OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            if (useNnapi) {
-                runCatching { addNnapi() }
-            }
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            setIntraOpNumThreads(4)
         }
         swapSession = env.createSession(swapperFile.absolutePath, opts)
         val inputNames = swapSession.inputNames.toList()
@@ -58,10 +55,8 @@ class FaceSwapper(
 
         if (enhancerFile != null && enhancerFile.exists() && enhancerFile.length() > 1024L) {
             val enhOpts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                if (useNnapi) {
-                    runCatching { addNnapi() }
-                }
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                setIntraOpNumThreads(4)
             }
             enhanceSession = env.createSession(enhancerFile.absolutePath, enhOpts)
             enhanceInputName = enhanceSession.inputNames.first()
@@ -71,7 +66,7 @@ class FaceSwapper(
         }
 
         faceParser = if (parserFile != null && parserFile.exists() && parserFile.length() > 1024L) {
-            FaceParser(env, parserFile, useNnapi)
+            FaceParser(env, parserFile, useNnapi = false)
         } else {
             null
         }
@@ -315,10 +310,6 @@ class FaceSwapper(
         return mask
     }
 
-    /**
-     * Fallback geometric mouth mask based on InsightFace aligned template mouth position
-     * when face_parser.onnx is not yet imported.
-     */
     private fun buildGeometricMouthMask(size: Int): FloatArray {
         val mask = FloatArray(size * size)
         val cx = size * 0.50f

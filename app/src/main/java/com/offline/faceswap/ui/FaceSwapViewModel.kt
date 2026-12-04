@@ -91,7 +91,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                     importingModelType = null,
                     message = res.fold(
                         onSuccess = { "${type.displayName} 匯入成功 (${String.format("%.1f", it.sizeMb)} MB)" },
-                        onFailure = { "匯入失敗：${it.message}" }
+                        onFailure = { "匯入失敗：${it.message ?: it::class.java.simpleName}" }
                     )
                 )
             }
@@ -133,7 +133,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update {
                         it.copy(
                             isDetectingSource = false,
-                            message = "解析照片人臉失敗：${err.message}"
+                            message = "解析照片人臉失敗：${err.message ?: err::class.java.simpleName}"
                         )
                     }
                 }
@@ -171,7 +171,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update {
                         it.copy(
                             isDetectingVideo = false,
-                            message = "解析影片人臉失敗：${err.message}"
+                            message = "解析影片人臉失敗：${err.message ?: err::class.java.simpleName}"
                         )
                     }
                 }
@@ -244,11 +244,15 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                 }
             } catch (e: Throwable) {
                 outFile.delete()
+                val detail = e.message?.takeIf { it.isNotBlank() }
+                    ?: e.cause?.message?.takeIf { it.isNotBlank() }
+                    ?: e.stackTrace.firstOrNull()?.let { "${it.className.substringAfterLast('.')}:${it.lineNumber}" }
+                    ?: "未知錯誤"
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
                         progress = null,
-                        message = "處理失敗：${e.message}"
+                        message = "處理失敗 (${e::class.java.simpleName})：$detail"
                     )
                 }
             }
