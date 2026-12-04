@@ -208,7 +208,9 @@ class FaceSwapper(
             }
         }
 
-        return Bitmap.createBitmap(outPixels, swapSize, swapSize, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(swapSize, swapSize, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPixels, 0, swapSize, 0, 0, swapSize, swapSize)
+        }
     }
 
     private fun runEnhanceInference(face512: Bitmap): Bitmap {
@@ -250,7 +252,9 @@ class FaceSwapper(
             }
         }
 
-        return Bitmap.createBitmap(outPixels, enhanceSize, enhanceSize, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(enhanceSize, enhanceSize, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPixels, 0, enhanceSize, 0, 0, enhanceSize, enhanceSize)
+        }
     }
 
     private fun matchColorAndApplyMask(swapped: Bitmap, target: Bitmap, mask: FloatArray) {

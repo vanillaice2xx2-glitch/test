@@ -97,7 +97,7 @@ fun MainScreen(viewModel: FaceSwapViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("離線 AI 換臉工作室 v5", fontWeight = FontWeight.Bold) }
+                title = { Text("離線 AI 換臉工作室 v6", fontWeight = FontWeight.Bold) }
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
