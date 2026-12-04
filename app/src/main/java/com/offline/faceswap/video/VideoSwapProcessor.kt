@@ -103,45 +103,56 @@ class VideoSwapProcessor(
         outputFile: File,
         onProgress: (SwapProgress) -> Unit
     ): File = withContext(Dispatchers.Default) {
-        val env = OrtEnvironment.getEnvironment()
-        val enhancerFile = if (enableEnhancement && modelManager.isEnhancerReady()) {
-            modelManager.getModelFile(ModelType.ENHANCER)
-        } else {
-            null
-        }
-        val parserFile = if (preserveMouth && modelManager.isParserReady()) {
-            modelManager.getModelFile(ModelType.PARSER)
-        } else {
-            null
-        }
+        var initStage = "準備環境"
+        try {
+            val env = OrtEnvironment.getEnvironment()
+            val enhancerFile = if (enableEnhancement && modelManager.isEnhancerReady()) {
+                modelManager.getModelFile(ModelType.ENHANCER)
+            } else {
+                null
+            }
+            val parserFile = if (preserveMouth && modelManager.isParserReady()) {
+                modelManager.getModelFile(ModelType.PARSER)
+            } else {
+                null
+            }
 
-        onProgress(SwapProgress(0, 1, 0f, 0L, "正在載入 AI 模型..."))
+            onProgress(SwapProgress(0, 1, 0f, 0L, "正在載入 AI 模型..."))
 
-        FaceDetectorScf(env, modelManager.getModelFile(ModelType.DETECTOR), useNnapi = false).use { detector ->
-            FaceRecognizer(env, modelManager.getModelFile(ModelType.RECOGNIZER), useNnapi = false).use { recognizer ->
-                FaceSwapper(
-                    env = env,
-                    swapperFile = modelManager.getModelFile(ModelType.SWAPPER),
-                    enhancerFile = enhancerFile,
-                    parserFile = parserFile
-                ).use { swapper ->
-                    val sourceLatent = swapper.prepareSourceLatent(sourceEmbedding)
-                    transcodeAndSwap(
-                        videoUri = videoUri,
-                        outputFile = outputFile,
-                        detector = detector,
-                        recognizer = recognizer,
-                        swapper = swapper,
-                        sourceLatent = sourceLatent,
-                        targetRefEmbedding = targetVideoEmbedding,
-                        enableEnhancement = enableEnhancement,
-                        preserveMouth = preserveMouth,
-                        onProgress = onProgress
-                    )
+            initStage = "載入人臉偵測模型"
+            FaceDetectorScf(env, modelManager.getModelFile(ModelType.DETECTOR), useNnapi = false).use { detector ->
+                initStage = "載入人臉特徵模型"
+                FaceRecognizer(env, modelManager.getModelFile(ModelType.RECOGNIZER), useNnapi = false).use { recognizer ->
+                    initStage = "載入換臉/增強/分割模型"
+                    FaceSwapper(
+                        env = env,
+                        swapperFile = modelManager.getModelFile(ModelType.SWAPPER),
+                        enhancerFile = enhancerFile,
+                        parserFile = parserFile
+                    ).use { swapper ->
+                        initStage = "計算來源特徵"
+                        val sourceLatent = swapper.prepareSourceLatent(sourceEmbedding)
+                        initStage = "執行影片轉檔"
+                        transcodeAndSwap(
+                            videoUri = videoUri,
+                            outputFile = outputFile,
+                            detector = detector,
+                            recognizer = recognizer,
+                            swapper = swapper,
+                            sourceLatent = sourceLatent,
+                            targetRefEmbedding = targetVideoEmbedding,
+                            enableEnhancement = enableEnhancement,
+                            preserveMouth = preserveMouth,
+                            onProgress = onProgress
+                        )
+                    }
                 }
             }
+            outputFile
+        } catch (e: Throwable) {
+            if (e.message?.startsWith("[") == true) throw e
+            throw IllegalStateException("[$initStage] ${e::class.java.simpleName}: ${e.message ?: "無訊息"}", e)
         }
-        outputFile
     }
 
     private suspend fun transcodeAndSwap(
@@ -157,76 +168,82 @@ class VideoSwapProcessor(
         onProgress: (SwapProgress) -> Unit
     ) {
         if (outputFile.exists()) outputFile.delete()
+        var stage = "初始化讀取影片"
 
         val extractor = MediaExtractor()
-        extractor.setDataSource(context, videoUri, null)
-
-        var videoTrackIndex = -1
-        var audioTrackIndex = -1
-        var inputVideoFormat: MediaFormat? = null
-        var inputAudioFormat: MediaFormat? = null
-
-        for (i in 0 until extractor.trackCount) {
-            val format = extractor.getTrackFormat(i)
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-            if (mime.startsWith("video/") && videoTrackIndex == -1) {
-                videoTrackIndex = i
-                inputVideoFormat = format
-            } else if (mime.startsWith("audio/") && audioTrackIndex == -1) {
-                audioTrackIndex = i
-                inputAudioFormat = format
-            }
-        }
-
-        val vFormat = inputVideoFormat ?: error("影片中找不到視訊軌")
-        val videoMime = vFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
-        val srcWidth = vFormat.getInteger(MediaFormat.KEY_WIDTH)
-        val srcHeight = vFormat.getInteger(MediaFormat.KEY_HEIGHT)
-
-        val rotation = readVideoRotation(videoUri, vFormat)
-        val durationUs = if (vFormat.containsKey(MediaFormat.KEY_DURATION)) {
-            vFormat.getLong(MediaFormat.KEY_DURATION)
-        } else 0L
-        val fps = if (vFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-            vFormat.getInteger(MediaFormat.KEY_FRAME_RATE).coerceIn(15, 60)
-        } else 30
-        val estimatedTotalFrames = if (durationUs > 0) {
-            ((durationUs / 1_000_000.0) * fps).toInt().coerceAtLeast(1)
-        } else 300
-
-        val uprightW = if (rotation == 90 || rotation == 270) srcHeight else srcWidth
-        val uprightH = if (rotation == 90 || rotation == 270) srcWidth else srcHeight
-
-        val scale = min(1.0f, 1280.0f / max(uprightW, uprightH))
-        val outWidth = (((uprightW * scale).toInt()) / 16).coerceAtLeast(1) * 16
-        val outHeight = (((uprightH * scale).toInt()) / 16).coerceAtLeast(1) * 16
-
-        val (encoderName, colorFormat) = selectAvcEncoderAndColorFormat()
-        val encodeFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-            setInteger(MediaFormat.KEY_BIT_RATE, outWidth * outHeight * 4)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-
-        val decoder = MediaCodec.createDecoderByType(videoMime)
-        val encoder = if (encoderName != null) {
-            MediaCodec.createByCodecName(encoderName)
-        } else {
-            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        }
-        val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
         var muxerStarted = false
-        var muxerVideoTrack = -1
-        var muxerAudioTrack = -1
 
         try {
+            extractor.setDataSource(context, videoUri, null)
+
+            var videoTrackIndex = -1
+            var audioTrackIndex = -1
+            var inputVideoFormat: MediaFormat? = null
+            var inputAudioFormat: MediaFormat? = null
+
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") && videoTrackIndex == -1) {
+                    videoTrackIndex = i
+                    inputVideoFormat = format
+                } else if (mime.startsWith("audio/") && audioTrackIndex == -1) {
+                    audioTrackIndex = i
+                    inputAudioFormat = format
+                }
+            }
+
+            val vFormat = inputVideoFormat ?: error("影片中找不到視訊軌")
+            val videoMime = vFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
+            val srcWidth = vFormat.getInteger(MediaFormat.KEY_WIDTH)
+            val srcHeight = vFormat.getInteger(MediaFormat.KEY_HEIGHT)
+
+            val rotation = readVideoRotation(videoUri, vFormat)
+            val durationUs = if (vFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                vFormat.getLong(MediaFormat.KEY_DURATION)
+            } else 0L
+            val fps = if (vFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                vFormat.getInteger(MediaFormat.KEY_FRAME_RATE).coerceIn(15, 60)
+            } else 30
+            val estimatedTotalFrames = if (durationUs > 0) {
+                ((durationUs / 1_000_000.0) * fps).toInt().coerceAtLeast(1)
+            } else 300
+
+            val uprightW = if (rotation == 90 || rotation == 270) srcHeight else srcWidth
+            val uprightH = if (rotation == 90 || rotation == 270) srcWidth else srcHeight
+
+            val scale = min(1.0f, 1280.0f / max(uprightW, uprightH))
+            val outWidth = (((uprightW * scale).toInt()) / 16).coerceAtLeast(1) * 16
+            val outHeight = (((uprightH * scale).toInt()) / 16).coerceAtLeast(1) * 16
+
+            stage = "設定解碼器($videoMime)"
+            decoder = MediaCodec.createDecoderByType(videoMime)
             decoder.configure(vFormat, null, null, 0)
             decoder.start()
 
+            stage = "設定編碼器(${outWidth}x${outHeight})"
+            val (encoderName, colorFormat) = selectAvcEncoderAndColorFormat()
+            val encodeFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
+                setInteger(MediaFormat.KEY_BIT_RATE, outWidth * outHeight * 4)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            encoder = if (encoderName != null) {
+                MediaCodec.createByCodecName(encoderName)
+            } else {
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            }
             encoder.configure(encodeFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
+
+            stage = "初始化 Muxer"
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxerVideoTrack = -1
+            var muxerAudioTrack = -1
 
             extractor.selectTrack(videoTrackIndex)
 
@@ -245,6 +262,7 @@ class VideoSwapProcessor(
                 coroutineContext.ensureActive()
 
                 if (!inputDone) {
+                    stage = "解碼輸入"
                     val inIdx = decoder.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
                         val buf = decoder.getInputBuffer(inIdx)
@@ -262,6 +280,7 @@ class VideoSwapProcessor(
                 }
 
                 if (!decodeDone) {
+                    stage = "解碼輸出與換臉"
                     val outIdx = decoder.dequeueOutputBuffer(decInfo, 10_000)
                     if (outIdx >= 0) {
                         val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -277,6 +296,7 @@ class VideoSwapProcessor(
                                     }
                                 } else uprightBmp
 
+                                stage = "AI 換臉推論(第${processedFrames + 1}幀)"
                                 val swappedBmp = processSingleFrame(
                                     frame = scaledBmp,
                                     detector = detector,
@@ -291,6 +311,7 @@ class VideoSwapProcessor(
 
                                 if (swappedBmp !== scaledBmp) scaledBmp.recycle()
 
+                                stage = "編碼輸入"
                                 val yuvBytes = bitmapToYuv420(swappedBmp, colorFormat)
                                 swappedBmp.recycle()
 
@@ -324,6 +345,7 @@ class VideoSwapProcessor(
                     }
                 }
 
+                stage = "編碼輸出與寫入"
                 while (true) {
                     val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 5_000)
                     when {
@@ -363,6 +385,7 @@ class VideoSwapProcessor(
             }
 
             if (audioTrackIndex != -1 && muxerStarted && muxerAudioTrack != -1) {
+                stage = "合併音訊"
                 onProgress(SwapProgress(processedFrames, processedFrames, 0.99f, 0L, "正在合併原始音訊..."))
                 runCatching {
                     extractor.unselectTrack(videoTrackIndex)
@@ -385,13 +408,15 @@ class VideoSwapProcessor(
             }
 
             onProgress(SwapProgress(processedFrames, processedFrames, 1.0f, 0L, "處理完成！"))
+        } catch (e: Throwable) {
+            throw IllegalStateException("[$stage] ${e::class.java.simpleName}: ${e.message ?: "無詳細訊息"}", e)
         } finally {
-            runCatching { decoder.stop() }
-            runCatching { decoder.release() }
-            runCatching { encoder.stop() }
-            runCatching { encoder.release() }
-            runCatching { if (muxerStarted) muxer.stop() }
-            runCatching { muxer.release() }
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            runCatching { if (muxerStarted) muxer?.stop() }
+            runCatching { muxer?.release() }
             runCatching { extractor.release() }
         }
     }
