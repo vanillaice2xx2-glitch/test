@@ -2,20 +2,24 @@ package com.offline.faceswap.ui
 
 import android.app.Application
 import android.content.ContentValues
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.offline.faceswap.model.ModelManager
 import com.offline.faceswap.model.ModelStatus
 import com.offline.faceswap.model.ModelType
+import com.offline.faceswap.service.FaceSwapService
+import com.offline.faceswap.service.SwapSessionRepository
+import com.offline.faceswap.service.SwapTaskRequest
 import com.offline.faceswap.video.FaceCandidate
 import com.offline.faceswap.video.SwapProgress
 import com.offline.faceswap.video.VideoSwapProcessor
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +28,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
-import kotlin.coroutines.cancellation.CancellationException
 
 data class MainUiState(
     val modelStatuses: Map<ModelType, ModelStatus> = emptyMap(),
@@ -61,8 +64,6 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private var swapJob: Job? = null
-
     init {
         viewModelScope.launch {
             modelManager.statuses.collect { map ->
@@ -73,6 +74,21 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                         enhancerReady = modelManager.isEnhancerReady(),
                         parserReady = modelManager.isParserReady()
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            SwapSessionRepository.state.collect { svc ->
+                _uiState.update { state ->
+                    state.copy(
+                        isProcessing = svc.isProcessing,
+                        progress = svc.progress,
+                        outputVideoFile = svc.outputVideoFile ?: state.outputVideoFile,
+                        message = svc.eventMessage ?: state.message
+                    )
+                }
+                if (svc.eventMessage != null) {
+                    SwapSessionRepository.clearEventMessage()
                 }
             }
         }
@@ -200,67 +216,29 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
         val sourceFace = state.sourceFaces.firstOrNull { it.id == state.selectedSourceFaceId } ?: return
         val targetFace = state.videoFaces.firstOrNull { it.id == state.selectedVideoFaceId } ?: return
 
-        swapJob?.cancel()
-        swapJob = viewModelScope.launch {
-            val outDir = File(getApplication<Application>().cacheDir, "outputs").apply { mkdirs() }
-            val outFile = File(outDir, "faceswap_${System.currentTimeMillis()}.mp4")
+        _uiState.update { it.copy(outputVideoFile = null, message = null) }
 
-            _uiState.update {
-                it.copy(
-                    isProcessing = true,
-                    outputVideoFile = null,
-                    progress = SwapProgress(0, 1, 0f, 0L, "準備中..."),
-                    message = null
-                )
-            }
+        SwapSessionRepository.pendingRequest = SwapTaskRequest(
+            videoUri = videoUri,
+            sourceEmbedding = sourceFace.embedding,
+            targetVideoEmbedding = targetFace.embedding,
+            enableEnhancement = state.enableEnhancement,
+            preserveMouth = state.preserveMouth
+        )
 
-            try {
-                processor.processVideo(
-                    videoUri = videoUri,
-                    sourceEmbedding = sourceFace.embedding,
-                    targetVideoEmbedding = targetFace.embedding,
-                    enableEnhancement = state.enableEnhancement,
-                    preserveMouth = state.preserveMouth,
-                    outputFile = outFile,
-                    onProgress = { prog ->
-                        _uiState.update { it.copy(progress = prog) }
-                    }
-                )
-                _uiState.update {
-                    it.copy(
-                        isProcessing = false,
-                        outputVideoFile = outFile,
-                        message = "換臉影片製作完成！"
-                    )
-                }
-            } catch (_: CancellationException) {
-                outFile.delete()
-                _uiState.update {
-                    it.copy(
-                        isProcessing = false,
-                        progress = null,
-                        message = "已取消處理"
-                    )
-                }
-            } catch (e: Throwable) {
-                outFile.delete()
-                val detail = e.message?.takeIf { it.isNotBlank() }
-                    ?: e.cause?.message?.takeIf { it.isNotBlank() }
-                    ?: e.stackTrace.firstOrNull()?.let { "${it.className.substringAfterLast('.')}:${it.lineNumber}" }
-                    ?: "未知錯誤"
-                _uiState.update {
-                    it.copy(
-                        isProcessing = false,
-                        progress = null,
-                        message = "處理失敗 (${e::class.java.simpleName})：$detail"
-                    )
-                }
-            }
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, FaceSwapService::class.java).apply {
+            action = FaceSwapService.ACTION_START
         }
+        ContextCompat.startForegroundService(ctx, intent)
     }
 
     fun cancelSwap() {
-        swapJob?.cancel()
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, FaceSwapService::class.java).apply {
+            action = FaceSwapService.ACTION_CANCEL
+        }
+        ctx.startService(intent)
     }
 
     fun saveOutputToGallery() {

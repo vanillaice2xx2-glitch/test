@@ -97,7 +97,7 @@ fun MainScreen(viewModel: FaceSwapViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("離線 AI 換臉工作室 v6", fontWeight = FontWeight.Bold) }
+                title = { Text("離線 AI 換臉工作室 v8", fontWeight = FontWeight.Bold) }
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -166,10 +166,22 @@ private fun SwapWorkspaceTab(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> uri?.let(onPickVideo) }
 
+    val scrollState = rememberScrollState()
+    val view = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(state.isProcessing) {
+        view.keepScreenOn = state.isProcessing
+        onDispose { view.keepScreenOn = false }
+    }
+    LaunchedEffect(state.outputVideoFile) {
+        if (state.outputVideoFile != null) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -338,8 +350,18 @@ private fun SwapWorkspaceTab(
                 state.selectedVideoFaceId != null &&
                 state.targetVideoUri != null
 
+            val notifLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { _ -> onStartSwap() }
+
             Button(
-                onClick = onStartSwap,
+                onClick = {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        onStartSwap()
+                    }
+                },
                 enabled = canStart,
                 modifier = Modifier.fillMaxWidth().height(52.dp)
             ) {
